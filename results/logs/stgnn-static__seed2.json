@@ -1,0 +1,24 @@
+{
+  "name": "stgnn-static",
+  "args": {
+    "graph": "static",
+    "window": 200,
+    "lookback": 20,
+    "tau": 0.0,
+    "hidden": 32,
+    "epochs": 200,
+    "patience": 15,
+    "lr": 0.001,
+    "batch": 32,
+    "seed": 2,
+    "tag": ""
+  },
+  "params": 8812,
+  "best_epoch": 49,
+  "best_val_mse_std": 0.37692707777023315,
+  "train_time_s": 54.66,
+  "infer_ms_per_day": 0.293,
+  "n_train": 902,
+  "n_val": 250,
+  "n_test": 502
+}

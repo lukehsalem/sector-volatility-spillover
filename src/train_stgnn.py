@@ -40,12 +40,36 @@ def prep_graph(kind, A, tau):
     return A
 
 
+def add_connectedness(feats, dates, window):
+    """Append per-node DY connectedness features that the row-normalized graph edges hide.
+
+    Each receiver's in-edges sum to 1, so the GraphConv only sees how a node *reallocates* a
+    constant unit of attention -- the regime *level* (total spillover, which co-moves with vol)
+    is normalized away. We re-expose it as three node features computed from theta dated t
+    (data through t only; no leakage), aligned to the panel dates:
+      FROM_i = share of i's variance coming from others   (row-sum - theta_ii, receiver role)
+      TO_j   = share of others' variance transmitted by j  (col-sum - theta_jj, transmitter role)
+      total  = scalar total-spillover index, broadcast to every node (the regime level)
+    """
+    s = np.load(C.PROC / f"spill_W{window}.npz")
+    sdates, theta, total = pd.DatetimeIndex(s["dates"]), s["theta"], s["total"]
+    assert (sdates[: len(dates)] == dates).all(), "spillover dates must align with panel dates"
+    diag = np.diagonal(theta, axis1=1, axis2=2)                       # (T, N)
+    from_c = theta.sum(axis=2) - diag                                 # (T, N) receiver strength
+    to_c = theta.sum(axis=1) - diag                                   # (T, N) transmitter strength
+    tot_b = np.repeat(total[:, None], theta.shape[1], axis=1)         # (T, N) regime level
+    conn = np.stack([from_c, to_c, tot_b], axis=-1)                   # (T, N, 3)
+    return np.concatenate([feats, conn[: len(dates)]], axis=-1)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--graph", default="dynamic", choices=list(NAMES))
     ap.add_argument("--window", type=int, default=C.DY_WINDOW, help="DY rolling window (needs spill_W{W}.npz)")
     ap.add_argument("--lookback", type=int, default=20)
     ap.add_argument("--tau", type=float, default=0.0, help="edge threshold on spillover weights")
+    ap.add_argument("--conn", action="store_true",
+                    help="append per-node DY connectedness (FROM, TO, total index) as node features")
     ap.add_argument("--hidden", type=int, default=32)
     ap.add_argument("--epochs", type=int, default=200)
     ap.add_argument("--patience", type=int, default=15)
@@ -68,6 +92,8 @@ def main():
     assert (rv.index == gdates[: len(rv)]).all()
     dates = rv.index
     feats, target = build_features(rv, ret)
+    if a.conn:
+        feats = add_connectedness(feats, dates, a.window)
 
     ends = make_windows(feats, target, dates, a.lookback)
     tgt_dates = dates[ends + 1]
