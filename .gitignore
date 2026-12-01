@@ -1,0 +1,11 @@
+# Yahoo data is not ours to redistribute; README gives the download command.
+data/raw/
+data/processed/
+# forecasts are regenerable but small; keep them so the tables are auditable
+results/figures/*.png
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+.ipynb_checkpoints/
+.env
