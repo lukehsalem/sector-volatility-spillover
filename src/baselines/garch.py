@@ -1,51 +1,64 @@
-"""GARCH(1,1) baseline per sector, variance-matched to GK. Owner: Anneliese (demo scaffold).
-
-Fit GARCH(1,1)-t on 100*returns over the train span, then roll the conditional-variance
-recursion h_t = omega + alpha*eps_{t-1}^2 + beta*h_{t-1} forward (so the day-t forecast uses
-returns through t-1 only). Rescale to the intraday GK target by c_i = mean(rv_i)/mean(garch_i)
-on TRAIN dates (close-to-close variance has an overnight gap the GK estimator does not).
-
-Writes results/forecasts/garch__seed0.parquet. Usage: python -m src.baselines.garch
-"""
+"""GARCH(1,1) volatility baseline per sector, variance-matched to Garman-Klass RV."""
+import argparse
 import warnings
 
+from arch import arch_model
 import numpy as np
 import pandas as pd
-from arch import arch_model
 
 from src import config as C
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seed", type=int, default=0)
+    ap.parse_args()
+
     rv = pd.read_parquet(C.PROC / "rv.parquet")[C.TICKERS]
     ret = pd.read_parquet(C.PROC / "returns.parquet")[C.TICKERS].reindex(rv.index)
-    split = C.split_of(rv.index)
-    is_train = split == "train"
-    out = split != "train"
 
-    fc = pd.DataFrame(index=rv.index, columns=C.TICKERS, dtype=float)
-    for tk in C.TICKERS:
-        r = ret[tk].fillna(0.0).to_numpy() * 100.0          # arch prefers ~O(1) scale
+    split = C.split_of(rv.index)
+    tr_mask = split == "train"
+    out_mask = split != "train"
+    first_out_pos = int(np.argmax(out_mask))
+
+    fc_df = pd.DataFrame(index=rv.index[out_mask], columns=C.TICKERS, dtype=np.float64)
+    fc_df.index.name = "date"
+    scale_factors = {}
+
+    for ticker in C.TICKERS:
+        # Scale log returns by 100 for numerical stability in arch optimization
+        y_pct = 100.0 * ret[ticker]
+        y_train = y_pct.iloc[tr_mask]
+
+        am_train = arch_model(y_train, vol="GARCH", p=1, q=1, dist="t", mean="Constant")
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            res = arch_model(r[is_train], vol="GARCH", p=1, q=1,
-                             dist="t", mean="Constant").fit(disp="off")
-        mu, omega = res.params["mu"], res.params["omega"]
-        alpha, beta = res.params["alpha[1]"], res.params["beta[1]"]
+            res_train = am_train.fit(disp="off")
 
-        eps = r - mu
-        h = np.empty_like(r)
-        h[0] = float(np.var(r[is_train]))                   # stable init (train-return variance);
-        for t in range(1, len(r)):                          # avoids explosion when alpha+beta>=1
-            h[t] = omega + alpha * eps[t - 1] ** 2 + beta * h[t - 1]
-        g = h / 1e4                                          # back to return-variance units
-        c = rv[tk].to_numpy()[is_train].mean() / g[is_train].mean()
-        fc[tk] = np.maximum(c * g, 1e-8)
+        # In-sample conditional variance (convert back from pct^2 to raw variance)
+        train_garch_var = (res_train.conditional_volatility.values ** 2) / 10000.0
+        train_gk_rv = rv[ticker].iloc[tr_mask].values
+        c_i = float(np.mean(train_gk_rv) / np.mean(train_garch_var))
+        scale_factors[ticker] = c_i
 
-    fc = fc[out]
-    fc.index.name = "date"
-    fc.to_parquet(C.FORECASTS / "garch__seed0.parquet")
-    print(f"garch: wrote {len(fc)} rows x {len(C.TICKERS)} sectors")
+        # Fix train-estimated parameters on full series; forecast(start=..., reindex=False)
+        # generates 1-step-ahead variance for day t using returns strictly through t-1
+        am_full = arch_model(y_pct, vol="GARCH", p=1, q=1, dist="t", mean="Constant")
+        res_fixed = am_full.fix(res_train.params)
+        fcast = res_fixed.forecast(horizon=1, start=first_out_pos - 1, reindex=False)
+
+        # Row index d in fcast.variance corresponds to origin date d -> target date d+1
+        var_1step = fcast.variance["h.1"].iloc[:-1].values / 10000.0
+        scaled_var = np.maximum(c_i * var_1step, 1e-12)
+        fc_df[ticker] = scaled_var
+
+    fc_df.to_parquet(C.FORECASTS / "garch__seed0.parquet")
+    c_vals = list(scale_factors.values())
+    print(
+        f"garch: wrote {len(fc_df)} rows ({fc_df.index.min().date()}..{fc_df.index.max().date()}); "
+        f"scale c range [{min(c_vals):.3f}, {max(c_vals):.3f}]"
+    )
 
 
 if __name__ == "__main__":
