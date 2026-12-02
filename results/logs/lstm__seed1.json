@@ -12,5 +12,9 @@
   "params": 31691,
   "best_epoch": 8,
   "best_val_mse_std": 0.4201311767101288,
-  "train_time_s": 4.67
+  "train_time_s": 8.61,
+  "infer_ms_per_day": 0.156,
+  "n_train": 1101,
+  "n_val": 250,
+  "n_test": 502
 }
