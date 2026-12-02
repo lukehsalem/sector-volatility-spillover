@@ -1,189 +1,246 @@
-"""Score every model's forecasts and write the shared CONTRACTS.md §3 tables.
-
-Produces, over the canonical model set (whatever forecasts exist in results/forecasts/):
-  results/tables/metrics_val.csv          RMSE, QLIKE (mean +/- std over seeds), pooled over sectors
-  results/tables/metrics_test.csv         same, test period
-  results/tables/metrics_test_by_sector.csv   model x sector QLIKE (test, mean over seeds)
-  results/tables/dm_test.csv              Diebold-Mariano: stgnn vs every other model, QLIKE loss
-
-Metric definitions (identical to src.quick_eval):
-  QLIKE = Patton (2011) robust loss  rv/h - log(rv/h) - 1   (>= 0, minimized at h = rv)
-  RMSE  = sqrt(mean((h - rv)^2)) in variance units (same as rv.parquet)
-  Metrics are pooled over all sector-days, computed per seed, then averaged over seeds.
-
-The DM test uses the seed-averaged (ensemble) forecast of each model, a daily loss series =
-mean QLIKE across sectors, a Newey-West HAC long-run variance, and the Harvey-Leybourne-Newbold
-(1997) small-sample correction with forecast horizon h=1. A negative DM statistic means stgnn has
-the lower loss (is better); the p-value is two-sided.
-
-Deterministic baselines contribute seed0 only (std = 0). Sensitivity / fix variants (extra -tag
-suffixes) are excluded from the main tables by default; pass --all to include every forecast file.
-
-Usage: python -m src.evaluate [--all]
-"""
+"""Evaluate all forecast files in results/forecasts/ on val and test splits."""
 import argparse
+from collections import defaultdict
 
 import numpy as np
 import pandas as pd
-from scipy.stats import t as student_t
+from scipy import stats
 
 from src import config as C
 
-# The models named in CONTRACTS.md §2; the main tables use these (in this order) when present.
-CANONICAL = ["naive", "har", "garch", "lstm", "stgnn",
-             "stgnn-nograph", "stgnn-static", "stgnn-corr", "stgnn-sym"]
-REF = "stgnn"  # the model every DM test compares against
+BASELINES = ["naive", "har", "garch", "lstm"]
+MODEL_ORDER = [
+    "naive",
+    "har",
+    "garch",
+    "lstm",
+    "stgnn-nograph",
+    "stgnn-static",
+    "stgnn-corr",
+    "stgnn-sym",
+    "stgnn",
+]
 
 
-def qlike_cells(h, y):
-    """Element-wise Patton QLIKE on arrays of forecast h and realized variance y."""
-    r = y / h
-    return r - np.log(r) - 1.0
+def order_models(names):
+    rank = {m: i for i, m in enumerate(MODEL_ORDER)}
+    return sorted(names, key=lambda m: (rank.get(m, len(MODEL_ORDER)), m))
 
 
-def truth(split: str) -> pd.DataFrame:
-    rv = pd.read_parquet(C.PROC / "rv.parquet")[C.TICKERS]
-    return rv[C.split_of(rv.index) == split]
+def rmse_ann_vol_pct(rv: np.ndarray, fc: np.ndarray) -> float:
+    ann_rv = np.sqrt(C.TRADING_DAYS * rv) * 100.0
+    ann_fc = np.sqrt(C.TRADING_DAYS * fc) * 100.0
+    return float(np.sqrt(np.mean((ann_rv - ann_fc) ** 2)))
 
 
-def seed_frames(model: str):
-    """List of per-seed forecast DataFrames for a model (missing seeds skipped)."""
-    out = []
-    for k in C.SEEDS:
-        p = C.FORECASTS / f"{model}__seed{k}.parquet"
-        if p.exists():
-            out.append(pd.read_parquet(p))
-    return out
+def qlike_matrix(rv: np.ndarray, fc: np.ndarray) -> np.ndarray:
+    f_safe = np.maximum(fc, 1e-12)
+    ratio = rv / f_safe
+    return ratio - np.log(ratio) - 1.0
 
 
-def present_models(include_all: bool):
-    if include_all:
-        names = sorted({p.name.split("__seed")[0] for p in C.FORECASTS.glob("*__seed*.parquet")})
-        # keep canonical ordering first, then any extras alphabetically
-        extras = [m for m in names if m not in CANONICAL]
-        return [m for m in CANONICAL if m in names] + extras
-    return [m for m in CANONICAL if seed_frames(m)]
+def diebold_mariano_nw(loss_other: np.ndarray, loss_bench: np.ndarray, max_lag: int = 5):
+    """Two-sided Diebold-Mariano test with Newey-West HAC variance (Bartlett kernel)."""
+    d = np.asarray(loss_other - loss_bench, dtype=np.float64)
+    T = len(d)
+    d_mean = float(np.mean(d))
+    d_cent = d - d_mean
+
+    gamma_0 = float(np.dot(d_cent, d_cent) / T)
+    lrv = gamma_0
+    for lag in range(1, min(max_lag, T - 1) + 1):
+        weight = 1.0 - lag / (max_lag + 1.0)
+        gamma_k = float(np.dot(d_cent[lag:], d_cent[:-lag]) / T)
+        lrv += 2.0 * weight * gamma_k
+
+    if lrv <= 0.0:
+        return 0.0, 1.0
+
+    dm_stat = d_mean / np.sqrt(lrv / T)
+    p_val = float(2.0 * stats.t.sf(np.abs(dm_stat), df=T - 1))
+    return float(dm_stat), p_val
 
 
-def pooled_metrics(frames, tr: pd.DataFrame):
-    """(qlike_mean, qlike_std, rmse_mean, rmse_std, n_days) pooled over sectors, over seeds."""
-    qs, rs, n = [], [], 0
-    for fc in frames:
-        idx = tr.index.intersection(fc.index)
-        n = len(idx)
-        h = fc.loc[idx, C.TICKERS].to_numpy(float)
-        y = tr.loc[idx, C.TICKERS].to_numpy(float)
-        qs.append(float(np.mean(qlike_cells(h, y))))
-        rs.append(float(np.sqrt(np.mean((h - y) ** 2))))
-    return np.mean(qs), np.std(qs), np.mean(rs), np.std(rs), n
+def format_mean_std(mean_val: float, std_val: float, n_seeds: int, decimals: int = 3) -> str:
+    if n_seeds <= 1:
+        return f"{mean_val:.{decimals}f}"
+    return f"{mean_val:.{decimals}f} ± {std_val:.{decimals}f}"
 
 
-def metrics_table(models, tr):
+def evaluate_split(rv_split: pd.DataFrame, grouped_fcs: dict, models: list) -> pd.DataFrame:
     rows = []
+    rv_vals = rv_split.values
     for m in models:
-        frames = seed_frames(m)
-        if not frames:
-            continue
-        qm, qsd, rm, rsd, n = pooled_metrics(frames, tr)
-        rows.append(dict(model=m, qlike_mean=qm, qlike_std=qsd,
-                         rmse_mean=rm, rmse_std=rsd, seeds=len(frames), n_days=n))
-    return pd.DataFrame(rows).sort_values("qlike_mean").reset_index(drop=True)
+        rmses, qlikes = [], []
+        for fc in grouped_fcs[m]:
+            fc_sub = fc.reindex(rv_split.index)[C.TICKERS]
+            if fc_sub.isna().any().any():
+                raise ValueError(f"Model {m} has missing forecast values on split dates.")
+            fc_vals = fc_sub.values
+            rmses.append(rmse_ann_vol_pct(rv_vals, fc_vals))
+            qlikes.append(float(np.mean(qlike_matrix(rv_vals, fc_vals))))
+
+        n_seeds = len(rmses)
+        rmse_m = float(np.mean(rmses))
+        rmse_s = float(np.std(rmses, ddof=1)) if n_seeds > 1 else 0.0
+        ql_m = float(np.mean(qlikes))
+        ql_s = float(np.std(qlikes, ddof=1)) if n_seeds > 1 else 0.0
+
+        rows.append(
+            {
+                "model": m,
+                "n_seeds": n_seeds,
+                "rmse_mean": rmse_m,
+                "rmse_std": rmse_s,
+                "qlike_mean": ql_m,
+                "qlike_std": ql_s,
+                "rmse": format_mean_std(rmse_m, rmse_s, n_seeds, decimals=2),
+                "qlike": format_mean_std(ql_m, ql_s, n_seeds, decimals=4),
+            }
+        )
+    return pd.DataFrame(rows)
 
 
-def by_sector_qlike(models, test):
-    """model x sector QLIKE on test, averaged over seeds."""
-    rows = {}
-    for m in models:
-        frames = seed_frames(m)
-        if not frames:
-            continue
-        per_seed = []
-        for fc in frames:
-            idx = test.index.intersection(fc.index)
-            h = fc.loc[idx, C.TICKERS].to_numpy(float)
-            y = test.loc[idx, C.TICKERS].to_numpy(float)
-            per_seed.append(qlike_cells(h, y).mean(axis=0))  # (N,) per sector
-        rows[m] = np.mean(per_seed, axis=0)
-    return pd.DataFrame(rows, index=C.TICKERS).T  # rows=model, cols=sector
+def build_latex_table(df_test: pd.DataFrame, dm_df: pd.DataFrame) -> str:
+    dm_map = {}
+    if not dm_df.empty:
+        dm_map = dict(zip(dm_df["model"], zip(dm_df["dm_stat"], dm_df["p_value"])))
 
+    rmse_order = np.argsort(df_test["rmse_mean"].values)
+    ql_order = np.argsort(df_test["qlike_mean"].values)
+    rmse_best, rmse_second = rmse_order[0], rmse_order[1] if len(rmse_order) > 1 else -1
+    ql_best, ql_second = ql_order[0], ql_order[1] if len(ql_order) > 1 else -1
 
-def ensemble_daily_loss(model, test):
-    """Daily QLIKE loss (mean across sectors) of a model's seed-averaged forecast, on test."""
-    frames = seed_frames(model)
-    idx = test.index
-    for fc in frames:
-        idx = idx.intersection(fc.index)
-    h = np.mean([fc.loc[idx, C.TICKERS].to_numpy(float) for fc in frames], axis=0)
-    y = test.loc[idx, C.TICKERS].to_numpy(float)
-    return pd.Series(qlike_cells(h, y).mean(axis=1), index=idx)
+    def style_cell(text: str, idx: int, best_idx: int, second_idx: int) -> str:
+        tex = text.replace("±", r"$\pm$")
+        if idx == best_idx:
+            return rf"\textbf{{{tex}}}"
+        if idx == second_idx:
+            return rf"\underline{{{tex}}}"
+        return tex
 
+    lines = [
+        r"\begin{tabular}{lccc}",
+        r"\toprule",
+        r"Model & RMSE (\% ann. vol) $\downarrow$ & QLIKE $\downarrow$ & DM stat ($p$-val) \\",
+        r"\midrule",
+    ]
 
-def dm_test(loss_ref: pd.Series, loss_other: pd.Series, h: int = 1):
-    """Diebold-Mariano with Newey-West HAC variance + HLN correction. Returns (stat, p, better)."""
-    idx = loss_ref.index.intersection(loss_other.index)
-    d = (loss_ref.loc[idx] - loss_other.loc[idx]).to_numpy()
-    n = len(d)
-    dbar = d.mean()
-    dev = d - dbar
-    q = int(np.floor(4 * (n / 100) ** (2 / 9)))             # automatic Bartlett bandwidth
-    lrv = float(np.mean(dev ** 2))
-    for k in range(1, q + 1):
-        w = 1 - k / (q + 1)
-        lrv += 2 * w * float(np.mean(dev[k:] * dev[:-k]))
-    stat = dbar / np.sqrt(lrv / n)
-    stat *= np.sqrt((n + 1 - 2 * h + h * (h - 1) / n) / n)  # HLN small-sample correction
-    p = float(2 * (1 - student_t.cdf(abs(stat), df=n - 1)))
-    better = REF if dbar < 0 else loss_other.name
-    return float(stat), p, better, n
+    for i, row in df_test.iterrows():
+        m = row["model"]
+        rmse_str = style_cell(row["rmse"], i, rmse_best, rmse_second)
+        ql_str = style_cell(row["qlike"], i, ql_best, ql_second)
+        if m == "stgnn":
+            dm_str = "---"
+        elif m in dm_map:
+            stat_v, p_v = dm_map[m]
+            dm_str = f"{stat_v:.2f} ({p_v:.3f})"
+        else:
+            dm_str = "n/a"
+        lines.append(f"{m} & {rmse_str} & {ql_str} & {dm_str} \\\\")
+
+    base_rows = df_test[df_test["model"].isin(BASELINES)]
+    stgnn_rows = df_test[df_test["model"] == "stgnn"]
+    if not base_rows.empty and not stgnn_rows.empty:
+        best_base_rmse = float(base_rows["rmse_mean"].min())
+        best_base_ql = float(base_rows["qlike_mean"].min())
+        st_rmse = float(stgnn_rows["rmse_mean"].iloc[0])
+        st_ql = float(stgnn_rows["qlike_mean"].iloc[0])
+        gain_rmse = 100.0 * (best_base_rmse - st_rmse) / best_base_rmse
+        gain_ql = 100.0 * (best_base_ql - st_ql) / best_base_ql
+        lines.append(r"\midrule")
+        lines.append(
+            rf"\% Gain vs. Best Baseline & {gain_rmse:+.2f}\% & {gain_ql:+.2f}\% & --- \\"
+        )
+
+    lines.extend([r"\bottomrule", r"\end{tabular}"])
+    return "\n".join(lines)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Write the shared CONTRACTS §3 metrics tables.")
-    ap.add_argument("--all", action="store_true",
-                    help="include every forecast file (not just canonical models)")
-    a = ap.parse_args()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dm-lag", type=int, default=5, help="Newey-West max lag for DM test")
+    args = ap.parse_args()
 
-    models = present_models(a.all)
+    rv = pd.read_parquet(C.PROC / "rv.parquet")[C.TICKERS]
+    split = C.split_of(rv.index)
+    rv_val = rv.loc[split == "val"]
+    rv_test = rv.loc[split == "test"]
+
+    files = sorted(C.FORECASTS.glob("*__seed*.parquet"))
+    if not files:
+        raise FileNotFoundError(f"No forecast parquet files found in {C.FORECASTS}")
+
+    grouped = defaultdict(list)
+    for fp in files:
+        model_name = fp.stem.split("__seed")[0]
+        df = pd.read_parquet(fp)[C.TICKERS]
+        grouped[model_name].append(df)
+
+    req_dates = rv.index[split != "train"]
+    valid_grouped = {}
+    for m, fcs in grouped.items():
+        if all(req_dates.isin(fc.index).all() for fc in fcs):
+            valid_grouped[m] = fcs
+        else:
+            print(f"Skipping {m}: forecast dates do not cover full val+test index of rv.parquet")
+
+    models = order_models(list(valid_grouped.keys()))
     if not models:
-        print("No forecasts in results/forecasts/ — run the models first.")
-        return
-    val, test = truth("val"), truth("test")
+        raise RuntimeError("No models matched the val+test dates in rv.parquet.")
 
-    mv = metrics_table(models, val)
-    mt = metrics_table(models, test)
-    mv.to_csv(C.TABLES / "metrics_val.csv", index=False)
-    mt.to_csv(C.TABLES / "metrics_test.csv", index=False)
+    df_val = evaluate_split(rv_val, valid_grouped, models)
+    df_test = evaluate_split(rv_test, valid_grouped, models)
+    df_val.to_csv(C.TABLES / "metrics_val.csv", index=False)
+    df_test.to_csv(C.TABLES / "metrics_test.csv", index=False)
 
-    sector = by_sector_qlike(models, test)
-    sector.to_csv(C.TABLES / "metrics_test_by_sector.csv")
+    mean_fc_test = {}
+    for m in models:
+        arrs = [fc.reindex(rv_test.index)[C.TICKERS].values for fc in valid_grouped[m]]
+        mean_fc_test[m] = np.mean(arrs, axis=0)
+
+    sector_rows = []
+    rv_test_vals = rv_test.values
+    for m in models:
+        ql_mat = qlike_matrix(rv_test_vals, mean_fc_test[m])
+        sec_means = np.mean(ql_mat, axis=0)
+        row = {"model": m}
+        row.update({t: float(v) for t, v in zip(C.TICKERS, sec_means)})
+        sector_rows.append(row)
+    df_sector = pd.DataFrame(sector_rows)
+    df_sector.to_csv(C.TABLES / "metrics_test_by_sector.csv", index=False)
 
     dm_rows = []
-    if REF in models:
-        ref_loss = ensemble_daily_loss(REF, test)
+    if "stgnn" in mean_fc_test:
+        stgnn_daily_ql = np.mean(qlike_matrix(rv_test_vals, mean_fc_test["stgnn"]), axis=1)
         for m in models:
-            if m == REF:
+            if m == "stgnn":
                 continue
-            other = ensemble_daily_loss(m, test)
-            other.name = m
-            stat, p, better, n = dm_test(ref_loss, other)
-            dm_rows.append(dict(model=m, dm_stat=stat, p_value=p, better=better, n_days=n))
-    dm = pd.DataFrame(dm_rows)
-    dm.to_csv(C.TABLES / "dm_test.csv", index=False)
+            m_daily_ql = np.mean(qlike_matrix(rv_test_vals, mean_fc_test[m]), axis=1)
+            dm_stat, p_val = diebold_mariano_nw(m_daily_ql, stgnn_daily_ql, max_lag=args.dm_lag)
+            dm_rows.append(
+                {
+                    "model": m,
+                    "mean_qlike_diff": float(np.mean(m_daily_ql - stgnn_daily_ql)),
+                    "dm_stat": dm_stat,
+                    "p_value": p_val,
+                }
+            )
+    else:
+        print("Note: stgnn forecasts not found on current dates; writing empty dm_test.csv.")
 
-    # console summary
-    present_baselines = [m for m in ("naive", "har", "garch", "lstm") if m in set(mt.model)]
-    note = "" if present_baselines else "  (baselines not yet present; STGNN family only)"
-    print(f"Evaluated {len(models)} model(s){note}. Wrote metrics_val/metrics_test/"
-          f"metrics_test_by_sector/dm_test to {C.TABLES}.\n")
-    show = mt.assign(QLIKE=mt.qlike_mean.map("{:.4f}".format) + " ± " + mt.qlike_std.map("{:.4f}".format),
-                     RMSEx1e4=(mt.rmse_mean * 1e4).map("{:.3f}".format) + " ± " + (mt.rmse_std * 1e4).map("{:.3f}".format))
-    print("TEST (sorted by QLIKE):")
-    print(show[["model", "QLIKE", "RMSEx1e4", "seeds", "n_days"]].to_string(index=False))
-    if dm_rows:
-        print("\nDiebold-Mariano vs stgnn (negative stat = stgnn better; two-sided p):")
-        print(dm.assign(dm_stat=dm.dm_stat.map("{:+.2f}".format),
-                        p_value=dm.p_value.map("{:.3f}".format))[
-              ["model", "dm_stat", "p_value", "better"]].to_string(index=False))
+    df_dm = pd.DataFrame(dm_rows, columns=["model", "mean_qlike_diff", "dm_stat", "p_value"])
+    df_dm.to_csv(C.TABLES / "dm_test.csv", index=False)
+
+    print("=== VALIDATION METRICS ===")
+    print(df_val[["model", "n_seeds", "rmse", "qlike"]].to_string(index=False))
+    print("\n=== TEST METRICS ===")
+    print(df_test[["model", "n_seeds", "rmse", "qlike"]].to_string(index=False))
+    if not df_dm.empty:
+        print("\n=== DIEBOLD-MARIANO (stgnn vs model, test QLIKE) ===")
+        print(df_dm.to_string(index=False))
+    print("\n=== LATEX TEST TABLE ===")
+    print(build_latex_table(df_test, df_dm))
 
 
 if __name__ == "__main__":
