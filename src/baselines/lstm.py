@@ -33,6 +33,10 @@ class SectorLSTM(nn.Module):
         return self.head(out[:, -1, :])
 
 
+def _to_tensor(arr: np.ndarray) -> torch.Tensor:
+    return torch.tensor(arr.tolist(), dtype=torch.float32)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lookback", type=int, default=20)
@@ -64,7 +68,7 @@ def main():
 
     def batch(idx):
         win = idx[:, None] + np.arange(-a.lookback + 1, 1)[None, :]
-        return torch.from_numpy(X[win]), torch.from_numpy(Y[idx])
+        return _to_tensor(X[win]), _to_tensor(Y[idx])
 
     model = SectorLSTM(len(C.TICKERS), X.shape[-1], hidden=a.hidden)
     opt = torch.optim.Adam(model.parameters(), lr=a.lr, weight_decay=1e-4)
@@ -107,7 +111,7 @@ def main():
     t1 = time.time()
     with torch.no_grad():
         xb, _ = batch(out_idx)
-        pred_std = model(xb).numpy()
+        pred_std = np.array(model(xb).tolist(), dtype=np.float64)
     infer_ms_per_day = 1000.0 * (time.time() - t1) / len(out_idx)
 
     mu = sc.y_inv(pred_std)
