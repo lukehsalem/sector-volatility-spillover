@@ -1,0 +1,25 @@
+{
+  "name": "stgnn-W300",
+  "args": {
+    "graph": "dynamic",
+    "window": 300,
+    "lookback": 20,
+    "tau": 0.0,
+    "conn": false,
+    "hidden": 32,
+    "epochs": 200,
+    "patience": 15,
+    "lr": 0.001,
+    "batch": 32,
+    "seed": 0,
+    "tag": "W300"
+  },
+  "params": 8812,
+  "best_epoch": 26,
+  "best_val_mse_std": 0.3787194490432739,
+  "train_time_s": 28.85,
+  "infer_ms_per_day": 0.275,
+  "n_train": 802,
+  "n_val": 250,
+  "n_test": 502
+}
