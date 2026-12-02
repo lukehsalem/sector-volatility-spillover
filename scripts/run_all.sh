@@ -25,5 +25,8 @@ for s in 0 1 2; do
   for t in 0.02 0.05; do python -m src.train_stgnn --tau $t --tag tau$t --seed $s; done
 done
 
+# Validate every forecast against the CONTRACTS §2 format before scoring (halts on any failure).
+python -m src.check_forecasts
+
 python -m src.evaluate
 python -m src.backtest

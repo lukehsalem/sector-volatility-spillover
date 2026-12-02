@@ -1,0 +1,25 @@
+{
+  "name": "stgnn-tau0.05",
+  "args": {
+    "graph": "dynamic",
+    "window": 200,
+    "lookback": 20,
+    "tau": 0.05,
+    "conn": false,
+    "hidden": 32,
+    "epochs": 200,
+    "patience": 15,
+    "lr": 0.001,
+    "batch": 32,
+    "seed": 1,
+    "tag": "tau0.05"
+  },
+  "params": 8812,
+  "best_epoch": 33,
+  "best_val_mse_std": 0.3773546814918518,
+  "train_time_s": 32.59,
+  "infer_ms_per_day": 0.19,
+  "n_train": 902,
+  "n_val": 250,
+  "n_test": 502
+}
