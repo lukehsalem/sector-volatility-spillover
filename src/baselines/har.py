@@ -1,44 +1,57 @@
-"""HAR-RV baseline (Corsi 2009) in log form, per sector, OLS. Owner: Anneliese (demo scaffold).
+"""HAR-RV baseline (Corsi, 2009) in log-variance form, fit per sector via OLS."""
+import argparse
 
-Per sector:  log rv_{t+1} = b0 + bd*log rv_t + bw*log mean(rv_{t-4..t}) + bm*log mean(rv_{t-21..t}).
-Fit OLS on train target-dates; forecast val+test. Lognormal bias correction uses val residuals.
-Writes results/forecasts/har__seed0.parquet. Usage: python -m src.baselines.har
-"""
 import numpy as np
 import pandas as pd
 
 from src import config as C
-from src.features import build_features, lognormal_correction
+from src.features import lognormal_correction
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seed", type=int, default=0)
+    ap.parse_args()
+
     rv = pd.read_parquet(C.PROC / "rv.parquet")[C.TICKERS]
-    ret = pd.read_parquet(C.PROC / "returns.parquet")[C.TICKERS]
-    feats, target = build_features(rv, ret)            # feats (T,N,5); target[t]=log rv_{t+1}
-    dates = rv.index
-    N, T = len(C.TICKERS), len(dates)
+    log_rv = np.log(rv)
 
-    X = feats[:, :, 0:3]                               # HAR regressors: log daily/weekly/monthly
-    tgt = np.full(T, "", dtype=object)                 # split of each sample's TARGET date dates[t+1]
-    tgt[:-1] = C.split_of(dates[1:])
-    valid = np.isfinite(X).all(axis=2) & np.isfinite(target)   # (T,N)
+    # Predictors observed at close of t-1 for target day t
+    x_d = log_rv.shift(1)
+    x_w = np.log(rv.rolling(5).mean()).shift(1)
+    x_m = np.log(rv.rolling(22).mean()).shift(1)
 
-    mu = np.full((T, N), np.nan)
-    for i in range(N):
-        tr = valid[:, i] & (tgt == "train")
-        Xtr = np.column_stack([np.ones(tr.sum()), X[tr, i, :]])
-        beta, *_ = np.linalg.lstsq(Xtr, target[tr, i], rcond=None)
-        pr = valid[:, i]                               # predict wherever features exist
-        mu[pr, i] = np.column_stack([np.ones(pr.sum()), X[pr, i, :]]) @ beta
+    split = C.split_of(rv.index)
+    valid_x = (~x_d.isna().any(axis=1)) & (~x_w.isna().any(axis=1)) & (~x_m.isna().any(axis=1))
 
-    resid_val = np.where((tgt == "val")[:, None] & valid, target - mu, np.nan)
-    s2 = lognormal_correction(resid_val)               # (N,) per-sector lognormal correction
+    tr_mask = (split == "train") & valid_x
+    va_mask = (split == "val") & valid_x
+    out_mask = (split != "train") & valid_x
 
-    sel = np.array([t for t in range(T - 1) if tgt[t] in ("val", "test") and valid[t].all()])
-    fc = pd.DataFrame(np.exp(mu[sel] + s2[None, :]), index=dates[sel + 1], columns=C.TICKERS)
+    mu_out = np.zeros((out_mask.sum(), len(C.TICKERS)), dtype=np.float64)
+    mu_val = np.zeros((va_mask.sum(), len(C.TICKERS)), dtype=np.float64)
+
+    for j, ticker in enumerate(C.TICKERS):
+        X_all = np.column_stack([
+            np.ones(len(rv)),
+            x_d[ticker].values,
+            x_w[ticker].values,
+            x_m[ticker].values,
+        ])
+        y_all = log_rv[ticker].values
+
+        beta, _, _, _ = np.linalg.lstsq(X_all[tr_mask], y_all[tr_mask], rcond=None)
+        mu_val[:, j] = X_all[va_mask] @ beta
+        mu_out[:, j] = X_all[out_mask] @ beta
+
+    resid_val = log_rv.loc[va_mask].values - mu_val
+    corr = lognormal_correction(resid_val)
+    fc_vals = np.maximum(np.exp(mu_out + corr), 1e-12)
+
+    fc = pd.DataFrame(fc_vals, index=rv.index[out_mask], columns=C.TICKERS)
     fc.index.name = "date"
     fc.to_parquet(C.FORECASTS / "har__seed0.parquet")
-    print(f"har: wrote {len(fc)} rows; lognormal s2 range [{s2.min():.3f}, {s2.max():.3f}]")
+    print(f"har: wrote {len(fc)} rows ({fc.index.min().date()}..{fc.index.max().date()})")
 
 
 if __name__ == "__main__":
