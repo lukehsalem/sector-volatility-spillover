@@ -1,6 +1,6 @@
 # Forecasting Volatility Spillover Across U.S. Equity Sectors
 
-A spatio-temporal graph neural network (STGNN) that forecasts next-day realized volatility for the 11 SPDR sector ETFs over a **daily-rebuilt, directed Diebold-Yilmaz spillover graph**. We score it on forecast error (RMSE, QLIKE) and on the drawdown of a volatility-scaled portfolio.
+A spatio-temporal graph neural network (STGNN) that forecasts next-day realized volatility for the 11 SPDR sector ETFs over a directed Diebold-Yilmaz spillover graph. We score it on forecast error (RMSE, QLIKE) and on the drawdown of a volatility-scaled portfolio, and run ablations to test whether the graph helps and whether rebuilding it daily matters. Short version: the graph helps (removing it costs 3.9% QLIKE), but a static spillover graph does as well as the daily-rebuilt one on 2024–2025.
 
 CIS 5930 / IDC 4290, Florida State University, Fall 2026. Anneliese English, Luke Salem.
 
@@ -30,6 +30,7 @@ bash scripts/run_all.sh
 | Main table, DM tests | `python -m src.evaluate` |
 | Portfolio table, equity curves | `python -m src.backtest` |
 | Ablations | `python -m src.train_stgnn --graph {none,static,corr,sym} --seed k` |
+| Fig: sensitivity, April 2025 case study, graph gain vs net spillover; tables: calm-vs-stress QLIKE, loss concentration | `python -m src.report_figures` |
 
 Seeds 0, 1, 2 for every neural model. Hardware and runtimes are logged in `results/logs/`.
 
@@ -45,6 +46,7 @@ src/analysis.py        data-analysis figures and stats table
 src/baselines/         naive, HAR-RV, GARCH(1,1), LSTM
 src/evaluate.py        RMSE, QLIKE, Diebold-Mariano
 src/backtest.py        volatility-scaled long-only portfolio, 5 bp costs
+src/report_figures.py  sensitivity, case-study and regime figures/tables for the report
 CONTRACTS.md           file formats shared by all components
 ```
 
